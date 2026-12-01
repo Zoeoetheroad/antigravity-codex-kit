@@ -28,6 +28,7 @@ from codex_runtime import (
     RECEIPT_LOG_ENV,
     StderrTail,
     append_task_receipt,
+    assign_thread_project_best_effort,
     receipt_log_requested,
     report_config_error,
     report_launch_error,
@@ -38,6 +39,7 @@ from codex_runtime import (
     resolve_target_dir,
     resolve_task_id,
     reveal_in_desktop_app,
+    sync_unassigned_worker_threads,
 )
 
 ALLOWED_EFFORTS = ("low", "medium", "high")
@@ -151,6 +153,16 @@ def parse_args() -> argparse.Namespace:
         metavar="SESSION_ID",
         default=None,
         help="Reveal an existing session in a background macOS Codex Desktop app without running a new turn.",
+    )
+    parser.add_argument(
+        "--sync-projects",
+        action="store_true",
+        help="Assign all active unassigned codex-worker sessions to matching Codex Desktop projects.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview changes without modifying Codex Desktop state (used with --sync-projects).",
     )
     parser.add_argument(
         "prompt",
@@ -384,6 +396,7 @@ def run_via_app_server(
     stderr_output = stderr_tail.finish()
 
     if exit_code == 0:
+        assign_thread_project_best_effort(thread_id, target_dir)
         reveal_in_desktop_app(thread_id, reveal_mode)
 
     status = "ok" if exit_code == 0 else f"failed({turn_status})"
@@ -553,6 +566,22 @@ def main() -> int:
     receipt_log = resolve_receipt_log(args.receipt_log)
     if receipt_log is None and receipt_log_requested(args.receipt_log):
         return 2
+    if args.sync_projects:
+        changes, backup_path = sync_unassigned_worker_threads(dry_run=args.dry_run)
+        mode_label = "dry-run" if args.dry_run else "applied"
+        if backup_path is not None:
+            print(f"[codex-worker] backup={backup_path}")
+        if not changes:
+            print(f"[codex-worker] sync-projects({mode_label}): 0 unassigned sessions to update.")
+            return 0
+        for item in changes:
+            print(
+                f"  {item['thread_id'][:13]} -> {item['project_name']} | "
+                f"cwd={item['cwd']} | {item.get('title', '')}"
+            )
+        print(f"[codex-worker] sync-projects({mode_label}): {len(changes)} session(s).")
+        return 0
+
     if args.reveal_only:
         try:
             canonical_id = str(uuid.UUID(args.reveal_only))

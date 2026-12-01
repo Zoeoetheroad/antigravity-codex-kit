@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -14,6 +15,8 @@ from typing import Any, Optional, TextIO
 
 DESKTOP_BUNDLE_ID = "com.openai.codex"
 RECEIPT_LOG_ENV = "CODEX_KIT_RECEIPT_LOG"
+AUTO_ASSIGN_ENV = "CODEX_WORKER_AUTO_ASSIGN_PROJECT"
+FALLBACK_PROJECT_ENV = "CODEX_WORKER_FALLBACK_PROJECT"
 REVEAL_ENV_MAP = {
     "auto": "auto",
     "always": "always",
@@ -300,3 +303,302 @@ def reveal_in_desktop_app(thread_id: Optional[str], mode: str, platform: Optiona
         return proc.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+
+
+def resolve_codex_home() -> Path:
+    raw = os.environ.get("CODEX_HOME")
+    if raw and raw.strip():
+        return Path(raw.strip()).expanduser()
+    return Path.home() / ".codex"
+
+
+def _norm_path(raw: str) -> str:
+    return os.path.normpath(os.path.expanduser(raw)).rstrip("/") or "/"
+
+
+def _is_subpath(child: str, parent: str) -> bool:
+    if parent == "/":
+        return child.startswith("/")
+    return child == parent or child.startswith(parent + "/")
+
+
+def match_local_project(
+    target_dir: str | Path,
+    local_projects: dict[str, Any],
+    fallback_dir: Optional[str] = None,
+    fallback_project: Optional[str] = None,
+) -> Optional[tuple[str, str]]:
+    """Match a thread cwd to a Codex Desktop local project.
+
+    Priority:
+    1. Exact match on a project's primary root (rootPaths[0]).
+    2. Exact match on a project's secondary root (rootPaths[1:]).
+    3. Longest parent-prefix match on a primary root (rootPaths[0]).
+    4. Longest parent-prefix match on a secondary root (rootPaths[1:]).
+    5. Fallback project (explicit fallback_project by name/id/root, then fallback_dir).
+    """
+    norm_target = _norm_path(str(target_dir))
+    primary_prefix: list[tuple[int, str, str]] = []
+    secondary_exact: list[tuple[str, str]] = []
+    secondary_prefix: list[tuple[int, str, str]] = []
+
+    for pid, proj in local_projects.items():
+        if not isinstance(proj, dict):
+            continue
+        name = str(proj.get("name") or pid)
+        roots = proj.get("rootPaths")
+        if not isinstance(roots, list) or not roots:
+            continue
+        norm_roots = [_norm_path(r) for r in roots if isinstance(r, str) and r.strip()]
+        if not norm_roots:
+            continue
+
+        primary = norm_roots[0]
+        if norm_target == primary:
+            return (pid, name)
+        if _is_subpath(norm_target, primary):
+            primary_prefix.append((len(primary), pid, name))
+
+        for sec in norm_roots[1:]:
+            if norm_target == sec:
+                secondary_exact.append((pid, name))
+            elif _is_subpath(norm_target, sec):
+                secondary_prefix.append((len(sec), pid, name))
+
+    if secondary_exact:
+        return secondary_exact[0]
+    if primary_prefix:
+        primary_prefix.sort(key=lambda item: item[0], reverse=True)
+        _, pid, name = primary_prefix[0]
+        return (pid, name)
+    if secondary_prefix:
+        secondary_prefix.sort(key=lambda item: item[0], reverse=True)
+        _, pid, name = secondary_prefix[0]
+        return (pid, name)
+
+    # Fallback 1: explicit fallback_project (project name, id, or primary root path).
+    if fallback_project and fallback_project.strip():
+        want = fallback_project.strip()
+        norm_want = _norm_path(want)
+        for pid, proj in local_projects.items():
+            if not isinstance(proj, dict):
+                continue
+            name = str(proj.get("name") or pid)
+            if pid == want or name.strip() == want:
+                return (pid, name)
+            roots = proj.get("rootPaths")
+            if isinstance(roots, list) and roots and isinstance(roots[0], str):
+                if _norm_path(roots[0]) == norm_want:
+                    return (pid, name)
+
+    # Fallback 2: project whose primary root matches fallback_dir (e.g. CODEX_WORKER_DEFAULT_DIR).
+    if fallback_dir and fallback_dir.strip():
+        norm_fb = _norm_path(fallback_dir.strip())
+        for pid, proj in local_projects.items():
+            if not isinstance(proj, dict):
+                continue
+            roots = proj.get("rootPaths")
+            if isinstance(roots, list) and roots and isinstance(roots[0], str):
+                if _norm_path(roots[0]) == norm_fb:
+                    return (pid, str(proj.get("name") or pid))
+
+    return None
+
+
+def _read_global_setting(cur: sqlite3.Cursor, key: str, default: Any) -> Any:
+    row = cur.execute(
+        "SELECT value FROM settings WHERE scope = 'global' AND key = ?",
+        (key,),
+    ).fetchone()
+    if not row:
+        return default
+    try:
+        return json.loads(row[0])
+    except (TypeError, json.JSONDecodeError):
+        return default
+
+
+def _write_global_setting(cur: sqlite3.Cursor, key: str, value: Any) -> None:
+    payload = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    cur.execute(
+        "INSERT INTO settings (scope, key, value) VALUES ('global', ?, ?) "
+        "ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
+        (key, payload),
+    )
+
+
+def assign_threads_to_projects(
+    thread_cwd_pairs: list[tuple[str, str]],
+    *,
+    codex_home: Optional[Path] = None,
+    dry_run: bool = False,
+    backup: bool = False,
+    fallback_dir: Optional[str] = None,
+    fallback_project: Optional[str] = None,
+) -> tuple[list[dict[str, str]], Optional[Path]]:
+    """Assign unassigned Codex threads to Desktop projects in .codex-global-state.sqlite."""
+    home = codex_home or resolve_codex_home()
+    db_path = home / ".codex-global-state.sqlite"
+    if not db_path.is_file():
+        return ([], None)
+
+    fb_dir = fallback_dir if fallback_dir is not None else os.environ.get("CODEX_WORKER_DEFAULT_DIR")
+    fb_proj = fallback_project if fallback_project is not None else os.environ.get(FALLBACK_PROJECT_ENV)
+
+    backup_path: Optional[Path] = None
+    changes: list[dict[str, str]] = []
+
+    if dry_run:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    else:
+        con = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+
+    in_tx = False
+    try:
+        cur = con.cursor()
+        # Check if backup is needed before starting a write transaction (SQLite
+        # cannot run con.backup() while the source connection holds an active tx).
+        if not dry_run and backup:
+            preview_projects = _read_global_setting(cur, "local-projects", {})
+            preview_assignments = _read_global_setting(cur, "thread-project-assignments", {})
+            if isinstance(preview_projects, dict) and preview_projects:
+                if not isinstance(preview_assignments, dict):
+                    preview_assignments = {}
+                needs_write = any(
+                    tid and tid not in preview_assignments
+                    and match_local_project(cwd, preview_projects, fallback_dir=fb_dir, fallback_project=fb_proj) is not None
+                    for tid, cwd in thread_cwd_pairs
+                )
+                if needs_write:
+                    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+                    backup_path = home / f".codex-global-state.sqlite.bak-{ts}"
+                    dst = sqlite3.connect(str(backup_path))
+                    try:
+                        con.backup(dst)
+                    finally:
+                        dst.close()
+
+        if not dry_run:
+            cur.execute("BEGIN IMMEDIATE")
+            in_tx = True
+
+        local_projects = _read_global_setting(cur, "local-projects", {})
+        if not isinstance(local_projects, dict) or not local_projects:
+            if in_tx:
+                cur.execute("ROLLBACK")
+                in_tx = False
+            return ([], None)
+
+        assignments = _read_global_setting(cur, "thread-project-assignments", {})
+        if not isinstance(assignments, dict):
+            assignments = {}
+        host_ids = _read_global_setting(cur, "thread-project-membership-host-ids", {})
+        if not isinstance(host_ids, dict):
+            host_ids = {}
+        projectless = _read_global_setting(cur, "projectless-thread-ids", [])
+        if not isinstance(projectless, list):
+            projectless = []
+        projectless_set = set(projectless)
+
+        projectless_changed = False
+        for thread_id, cwd in thread_cwd_pairs:
+            if not thread_id or thread_id in assignments:
+                continue
+            matched = match_local_project(
+                cwd,
+                local_projects,
+                fallback_dir=fb_dir,
+                fallback_project=fb_proj,
+            )
+            if not matched:
+                continue
+            project_id, project_name = matched
+            assignments[thread_id] = {"projectKind": "local", "projectId": project_id}
+            host_ids.setdefault(thread_id, "local")
+            if thread_id in projectless_set:
+                projectless_set.remove(thread_id)
+                projectless_changed = True
+            changes.append({
+                "thread_id": thread_id,
+                "cwd": cwd,
+                "project_id": project_id,
+                "project_name": project_name,
+            })
+
+        if dry_run or not changes:
+            if in_tx:
+                cur.execute("ROLLBACK")
+                in_tx = False
+            return (changes, None)
+
+        _write_global_setting(cur, "thread-project-assignments", assignments)
+        _write_global_setting(cur, "thread-project-membership-host-ids", host_ids)
+        if projectless_changed:
+            new_projectless = [tid for tid in projectless if tid in projectless_set]
+            _write_global_setting(cur, "projectless-thread-ids", new_projectless)
+        cur.execute("COMMIT")
+        in_tx = False
+        return (changes, backup_path)
+    except Exception:
+        if in_tx:
+            try:
+                con.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        raise
+    finally:
+        con.close()
+
+
+def assign_thread_project_best_effort(
+    thread_id: Optional[str],
+    target_dir: Path,
+) -> Optional[str]:
+    """Best-effort assign a newly created codex-worker thread to a Codex Desktop project."""
+    if not thread_id:
+        return None
+    raw_flag = os.environ.get(AUTO_ASSIGN_ENV)
+    if raw_flag is not None and raw_flag.strip().lower() in ("0", "false", "no", "off"):
+        return None
+    try:
+        changes, _ = assign_threads_to_projects([(thread_id, str(target_dir))])
+        if changes:
+            return changes[0]["project_name"]
+    except Exception as exc:
+        print(f"Warning: could not assign thread to Codex Desktop project: {exc}", file=sys.stderr)
+    return None
+
+
+def sync_unassigned_worker_threads(
+    *,
+    codex_home: Optional[Path] = None,
+    dry_run: bool = False,
+) -> tuple[list[dict[str, str]], Optional[Path]]:
+    """Find all active unassigned codex-worker threads and assign them to Desktop projects."""
+    home = codex_home or resolve_codex_home()
+    state_db = home / "state_5.sqlite"
+    if not state_db.is_file():
+        return ([], None)
+
+    con = sqlite3.connect(f"file:{state_db}?mode=ro", uri=True, timeout=5.0)
+    try:
+        rows = con.execute(
+            "SELECT id, cwd, substr(replace(title, char(10), ' '), 1, 48) "
+            "FROM threads "
+            "WHERE archived = 0 AND source = 'vscode' AND originator = 'codex-worker' "
+            "ORDER BY updated_at DESC"
+        ).fetchall()
+    finally:
+        con.close()
+
+    titles = {r[0]: r[2] for r in rows}
+    pairs = [(r[0], r[1]) for r in rows]
+    changes, backup_path = assign_threads_to_projects(
+        pairs,
+        codex_home=home,
+        dry_run=dry_run,
+        backup=not dry_run,
+    )
+    for item in changes:
+        item["title"] = titles.get(item["thread_id"], "")
+    return (changes, backup_path)
