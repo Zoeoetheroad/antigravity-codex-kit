@@ -84,6 +84,10 @@ codex-worker --resume <session_id> -C /path/to/repo "补充异常处理逻辑"
 # 整轮任务收尾后，在后台将已有会话刷出到 Codex 桌面端（不再起新对话）
 codex-worker --reveal-only <session_id>
 
+# 预览或批量将历史未归属的 codex-worker 会话归位到匹配的 Codex 桌面端项目
+codex-worker --sync-projects --dry-run
+codex-worker --sync-projects
+
 # 代码审查（默认审查未提交改动，也支持 --base <branch> / --commit <sha>）
 codex-review -C /path/to/repo
 codex-review --hard --base main -C /path/to/repo
@@ -94,6 +98,6 @@ codex-review --hard --base main -C /path/to/repo
 - **任务标识与回执**：`codex-worker` 和 `codex-review` 在状态行输出 `task_id`，省略 `--task-id <ID>` 时自动生成。派工、`--resume` 返工和审查可传同一 ID 来关联任务，续接会话仍使用 `session_id`。回执默认关闭，可用 `--receipt-log ~/.codex/receipts.jsonl` 或环境变量 `CODEX_KIT_RECEIPT_LOG` 启用（建议放在目标仓库外，避免被未提交审查或 `git add` 卷入），命令行参数优先，相对路径以调用命令时的目录为准。每次任务成功或失败追加一条 JSONL（新建文件权限为 `0600`），包含状态、退出码、耗时和一行输出摘要，`--reveal-only` 跳过写入。
 - **在 Codex 桌面客户端中查看会话**：Codex 桌面端与外部 `codex-worker` 各自持有独立 `app-server` 进程，且同一会话受单写者文件锁（`thread-writer-locks`）保护。实测桌面端一旦通过 `codex://threads/<session_id>` 或手动点击加载某会话，会长期持有该会话写锁（切到其他会话也不会立即释放），导致后续 `codex-worker --resume <session_id>` 报 `already has an active writer`。因此 `codex-worker` **默认不自动在桌面端打开会话**（`CODEX_WORKER_REVEAL=never`），以保证连续 `--resume` 追改不受影响；确认任务收尾、需要直接交接给已运行的 macOS 桌面端查看或继续对话时，可显式加 `--reveal`（或设置 `CODEX_WORKER_REVEAL=auto|always`），在不抢焦点的前提下通过 `open -g -b com.openai.codex codex://threads/<session_id>` 后台刷出该会话。
 - **统一默认项目目录（`CODEX_WORKER_DEFAULT_DIR`）**：`codex-worker` 传给 `-C` 的目录决定了会话在 Codex 桌面端侧边栏归属的项目。对于有明确仓库的任务，建议始终传入项目根目录；对于无明确已有项目的零散日常任务，可配置 `CODEX_WORKER_DEFAULT_DIR=/path/to/default-inbox` 统一收容未显式传 `-C` 的调用，避免桌面端侧边栏散落临时目录或杂项目录。显式传入 `-C` 时始终覆盖该环境变量；`codex-review` 针对具体仓库评审，不受该环境变量影响。
-- **Codex 桌面端项目白名单与防串位**：Codex 桌面端侧边栏的项目列表采用手动白名单机制（`projects` / `project_roots`），当前版本 `codex app-server` 协议暂不提供自动创建项目或绑定项目根目录的客户端 RPC。因此，首次向新目录或 `CODEX_WORKER_DEFAULT_DIR` 派发任务前，需先在 Codex 桌面端手动将该目录添加为项目；否则会话虽已正确记录 `cwd` 与 `vscode` 来源，仍会归入侧边栏的「最近」分类。同时建议保持「1 个 Codex 桌面项目只绑定 1 个专属根目录」，避免同一目录被多个项目重复挂载导致会话归属串位。
+- **Codex 桌面端项目归属与历史归位**：新版 Codex 桌面端通过 `~/.codex/.codex-global-state.sqlite` 中的 `thread-project-assignments` 维护会话与项目的归属关系，而 `codex app-server` 的 `thread/start` 协议暂不接受 `projectId`，导致外部派发的会话容易散落在「最近」中。`codex-worker` 现已在会话完成后自动匹配 `local-projects`（优先级：主目录 `rootPaths[0]` 精确匹配 → 附加目录精确匹配 → 最长父目录前缀匹配 → `CODEX_WORKER_FALLBACK_PROJECT` / `CODEX_WORKER_DEFAULT_DIR` 对应项目）并写入归属（不覆盖已有归属；可设 `CODEX_WORKER_AUTO_ASSIGN_PROJECT=0` 关闭）。如需一次性整理历史未归属会话，建议先退出 Codex 桌面端后运行 `codex-worker --sync-projects`（会自动生成 `.codex-global-state.sqlite.bak-*` 备份，支持 `--dry-run` 预演）。同时仍建议保持「1 个 Codex 桌面项目只绑定 1 个专属主目录」，避免多项目共享目录时归属混乱。
 - **在终端接管会话**：可通过 `codex resume <session_id>` 在终端交互界面中查看完整过程或继续对话。
 - **Codex 配置解析失败**：如果旧版 CLI 不识别当前配置（例如 `web_search = "indexed"`），报错会显示实际调用的 CLI 路径和可取得的版本。默认沿用 `PATH`；可用 `CODEX_BIN="/absolute/path/to/codex" codex-worker --read-only -C /path/to/project "只回复 OK"` 为单次调用指定兼容的可执行文件。工作树模式与 `codex-review` 同样接受 `CODEX_BIN`；显式指定无效路径时不会回退到 `PATH`。无需为此更改现有 Codex 配置。

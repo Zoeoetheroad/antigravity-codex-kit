@@ -627,6 +627,113 @@ class CodexBinTest(unittest.TestCase):
         self.assertIn("二次请示", dev_inst)
         self.assertIn(".tmp/", dev_inst)
 
+    def test_project_matching_auto_assign_and_sync_projects(self):
+        import sqlite3
+
+        codex_home = self.base / "fake_codex_home"
+        codex_home.mkdir()
+        proj_alpha = self.base / "proj-alpha"
+        proj_alpha_sub = proj_alpha / "sub" / "pkg"
+        proj_beta = self.base / "proj-beta"
+        proj_beta_extra = self.base / "proj-beta-extra"
+        proj_fallback = self.base / "default-inbox"
+        proj_untracked = self.base / "untracked-repo"
+        for d in (proj_alpha_sub, proj_beta, proj_beta_extra, proj_fallback, proj_untracked):
+            d.mkdir(parents=True)
+
+        # Build isolated .codex-global-state.sqlite
+        gpath = codex_home / ".codex-global-state.sqlite"
+        gcon = sqlite3.connect(str(gpath))
+        gcon.execute(
+            "CREATE TABLE settings (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key)) WITHOUT ROWID"
+        )
+        local_projects = {
+            "p-alpha": {"id": "p-alpha", "name": "Alpha", "rootPaths": [str(proj_alpha), str(proj_beta)]},
+            "p-beta": {"id": "p-beta", "name": "Beta", "rootPaths": [str(proj_beta), str(proj_beta_extra)]},
+            "p-fallback": {"id": "p-fallback", "name": "Default Inbox", "rootPaths": [str(proj_fallback)]},
+        }
+        existing_tid = "01a20000-0000-7000-8000-000000000001"
+        gcon.executemany(
+            "INSERT INTO settings (scope, key, value) VALUES ('global', ?, ?)",
+            [
+                ("local-projects", json.dumps(local_projects)),
+                ("thread-project-assignments", json.dumps({
+                    existing_tid: {"projectKind": "local", "projectId": "p-alpha"},
+                })),
+                ("thread-project-membership-host-ids", json.dumps({existing_tid: "local"})),
+                ("projectless-thread-ids", json.dumps(["01a20000-0000-7000-8000-000000000005"])),
+            ],
+        )
+        gcon.commit()
+        gcon.close()
+
+        # Build isolated state_5.sqlite
+        spath = codex_home / "state_5.sqlite"
+        scon = sqlite3.connect(str(spath))
+        scon.execute(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, title TEXT, source TEXT, originator TEXT, archived INTEGER, updated_at INTEGER)"
+        )
+        scon.executemany(
+            "INSERT INTO threads VALUES (?, ?, ?, 'vscode', 'codex-worker', 0, ?)",
+            [
+                # Already assigned to p-alpha even though cwd is proj_beta -> must NOT be overwritten
+                (existing_tid, str(proj_beta), "already-assigned", 100),
+                # Primary root match beats secondary root in p-alpha -> p-beta
+                ("01a20000-0000-7000-8000-000000000002", str(proj_beta), "beta-primary", 101),
+                # Secondary root exact match -> p-beta
+                ("01a20000-0000-7000-8000-000000000003", str(proj_beta_extra), "beta-extra", 102),
+                # Subdirectory of p-alpha -> p-alpha
+                ("01a20000-0000-7000-8000-000000000004", str(proj_alpha_sub), "alpha-sub", 103),
+                # Untracked repo -> fallback Default Inbox and removed from projectless-thread-ids
+                ("01a20000-0000-7000-8000-000000000005", str(proj_untracked), "untracked", 104),
+            ],
+        )
+        scon.commit()
+        scon.close()
+
+        self.env["CODEX_HOME"] = str(codex_home)
+        self.env["CODEX_BIN"] = str(self.override)
+        self.env["CODEX_WORKER_FALLBACK_PROJECT"] = "Default Inbox"
+
+        # 1. Dry-run previews 4 changes without modifying DB or creating backups
+        dry = self.run_cli("codex-worker", "--sync-projects", "--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("sync-projects(dry-run): 4 session(s).", dry.stdout)
+        self.assertEqual(list(codex_home.glob(".codex-global-state.sqlite.bak-*")), [])
+
+        # 2. Apply sync-projects creates backup and writes expected assignments
+        applied = self.run_cli("codex-worker", "--sync-projects")
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertIn("sync-projects(applied): 4 session(s).", applied.stdout)
+        self.assertEqual(len(list(codex_home.glob(".codex-global-state.sqlite.bak-*"))), 1)
+
+        gcon = sqlite3.connect(str(gpath))
+        tpa = json.loads(gcon.execute("SELECT value FROM settings WHERE scope='global' AND key='thread-project-assignments'").fetchone()[0])
+        hosts = json.loads(gcon.execute("SELECT value FROM settings WHERE scope='global' AND key='thread-project-membership-host-ids'").fetchone()[0])
+        projectless = json.loads(gcon.execute("SELECT value FROM settings WHERE scope='global' AND key='projectless-thread-ids'").fetchone()[0])
+        gcon.close()
+
+        self.assertEqual(tpa[existing_tid]["projectId"], "p-alpha")
+        self.assertEqual(tpa["01a20000-0000-7000-8000-000000000002"]["projectId"], "p-beta")
+        self.assertEqual(tpa["01a20000-0000-7000-8000-000000000003"]["projectId"], "p-beta")
+        self.assertEqual(tpa["01a20000-0000-7000-8000-000000000004"]["projectId"], "p-alpha")
+        self.assertEqual(tpa["01a20000-0000-7000-8000-000000000005"]["projectId"], "p-fallback")
+        self.assertEqual(hosts["01a20000-0000-7000-8000-000000000005"], "local")
+        self.assertEqual(projectless, [])
+
+        # 3. Running codex-worker on an untracked repo falls back via CODEX_WORKER_DEFAULT_DIR
+        self.env.pop("CODEX_WORKER_FALLBACK_PROJECT", None)
+        self.env["CODEX_WORKER_DEFAULT_DIR"] = str(proj_fallback)
+        run = self.run_cli_in("codex-worker", proj_untracked, "-C", str(proj_untracked), "--read-only", "Reply OK")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        gcon = sqlite3.connect(str(gpath))
+        tpa_after = json.loads(gcon.execute("SELECT value FROM settings WHERE scope='global' AND key='thread-project-assignments'").fetchone()[0])
+        gcon.close()
+        new_ids = set(tpa_after.keys()) - set(tpa.keys())
+        self.assertEqual(len(new_ids), 1)
+        new_tid = next(iter(new_ids))
+        self.assertEqual(tpa_after[new_tid]["projectId"], "p-fallback")
+
 
 if __name__ == "__main__":
     unittest.main()
